@@ -96,6 +96,48 @@ class ViewerTests(unittest.TestCase):
         self.assertEqual(self.client.get('/api/payroll-summary?file=missing').status_code, 404)
         self.assertEqual(self.client.get('/api/export/summary').status_code, 400)  # existing export API unchanged
 
+    def test_lan_mode_requires_access_code(self):
+        from app import LAN, LOGIN_ATTEMPTS
+        remote = {'REMOTE_ADDR': '192.168.1.50'}
+        lan_host = {'Host': '192.168.1.10:3000'}
+        # Default (no --lan): LAN addresses stay blocked.
+        self.assertEqual(self.client.get('/', headers=lan_host, environ_base=remote).status_code, 403)
+        LAN.update(enabled=True, hosts={'192.168.1.10'}, code='SECRET42')
+        try:
+            phone = app.test_client()
+            self.assertEqual(phone.get('/', headers=lan_host, environ_base=remote).status_code, 302)
+            self.assertEqual(phone.get('/api/files', headers=lan_host, environ_base=remote).status_code, 401)
+            self.assertEqual(phone.post('/api/upload', headers={**lan_host, 'X-Viewer-Request': '1'},
+                                        environ_base=remote).status_code, 401)
+            self.assertEqual(phone.get('/login', headers=lan_host, environ_base=remote).status_code, 200)
+            self.assertEqual(phone.post('/login', data={'code': 'wrong'}, headers=lan_host, environ_base=remote).status_code, 401)
+            self.assertEqual(phone.get('/', headers={'Host': 'evil.example'}, environ_base=remote).status_code, 403)
+            # Cross-site posts stay blocked; a real browser's same-origin "Origin: null" form post is accepted.
+            self.assertEqual(phone.post('/login', data={'code': 'SECRET42'}, headers={**lan_host, 'Origin': 'null'},
+                                        environ_base=remote).status_code, 403)
+            self.assertEqual(phone.post('/login', data={'code': 'SECRET42'}, headers={**lan_host, 'Origin': 'http://evil.example',
+                                        'Sec-Fetch-Site': 'cross-site'}, environ_base=remote).status_code, 403)
+            ok = phone.post('/login', data={'code': 'SECRET42'}, headers={**lan_host, 'Origin': 'null', 'Sec-Fetch-Site': 'same-origin'},
+                            environ_base=remote)
+            self.assertEqual(ok.status_code, 302)
+            post = {**lan_host, 'X-Viewer-Request': '1'}
+            uploaded = phone.post('/api/upload', data={'files': (io.BytesIO(self.payload), 'valid.bin')},
+                                  headers=post, environ_base=remote)
+            self.assertNotIn('error', uploaded.json['files'][0])
+            self.assertEqual(phone.post('/api/clear', headers=post, environ_base=remote).status_code, 200)
+            self.assertEqual(phone.get('/api/files', headers=lan_host, environ_base=remote).status_code, 200)  # still signed in
+            # Another device cannot see this device's files; this computer needs no code.
+            self.assertEqual(self.client.get('/api/files').json['files'], [])
+            # Brute-force limit.
+            attacker = app.test_client()
+            other = {'REMOTE_ADDR': '192.168.1.66'}
+            codes = [attacker.post('/login', data={'code': 'x'}, headers=lan_host, environ_base=other).status_code for _ in range(6)]
+            self.assertEqual(codes, [401] * 5 + [429])
+            self.assertEqual(attacker.post('/login', data={'code': 'SECRET42'}, headers=lan_host, environ_base=other).status_code, 429)
+        finally:
+            LAN.update(enabled=False, hosts=set(), code=None)
+            LOGIN_ATTEMPTS.clear()
+
     def test_sessions_clear_and_request_protection(self):
         self.upload()
         self.assertEqual(app.test_client().get('/api/files').json['files'],[])

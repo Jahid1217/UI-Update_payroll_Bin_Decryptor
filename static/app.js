@@ -13,6 +13,8 @@ function showProgress(label, percent) {
  $('processing-progress').hidden=false;$('progress-label').textContent=label;
  if(percent==null)$('upload-progress').removeAttribute('value');else $('upload-progress').value=percent;
 }
+// crypto.randomUUID() exists only on secure pages (HTTPS or localhost); LAN access is plain HTTP.
+function newJobId() { if (typeof crypto.randomUUID==='function') return crypto.randomUUID(); return Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join(''); }
 function uploadWithProgress(form, job, onUploaded) {
  return new Promise((resolve,reject)=>{
   const xhr=new XMLHttpRequest();
@@ -32,7 +34,7 @@ $('process').onclick = async () => {
  let timer, finished=false;
  try {
   await ready;
-  const job=crypto.randomUUID();
+  const job=newJobId();
   const poll=async()=>{try{const status=await api(`/api/progress/${job}`);if(!finished)showProgress(status.stage,status.percent);}catch(e){}if(!finished)timer=setTimeout(poll,500);};
   files=(await uploadWithProgress(form,job,()=>{if(!finished)poll();})).files;
   finished=true;clearTimeout(timer);showProgress('Preparing results...',null);

@@ -22,7 +22,7 @@ except ModuleNotFoundError:
     raise SystemExit('Flask is not installed. Run:\n  python3 -m venv .venv\n  .venv/bin/pip install -r requirements.txt\n'
                      'then start the app again.')
 
-from flask import Flask, jsonify, request, session, send_file, Response
+from flask import Flask, jsonify, request, session, send_file, Response, redirect
 from Bin import decrypt_aes_cbc_pkcs7, hex_to_bytes, check_fingerprints, check_fingerprint_templates, count_household_ids, is_fmr
 
 app = Flask(__name__)
@@ -128,14 +128,99 @@ def person_row(person, household, role):
     return {'household': str(person.get('houseHoldNumber') or person.get('householdNumber') or household), 'role': role, 'name': name, 'photo': bool(biometric.get('photo')), 'fingerprints': int(count), 'fmr_count': valid, 'invalid_templates': len(fingers) - valid, 'template_checks': templates, 'status': 'Present' if fingers else 'Missing fingerprints', 'details': person}
 
 
+# ---- Optional same-Wi-Fi (LAN) access: off unless started with `python3 app.py --lan` ----
+LAN = {'enabled': False, 'hosts': set(), 'code': None}
+LOGIN_ATTEMPTS = {}  # client IP -> list of recent failed-attempt times
+LOGIN_LIMIT, LOGIN_WINDOW = 5, 300  # 5 wrong codes per 5 minutes per device
+
+
+def lan_addresses():
+    """This computer's network names/addresses that LAN users may type in the browser."""
+    import socket
+    hosts = set()
+    try:  # address of the interface used for the local network (no packet is sent)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(('10.255.255.255', 1))
+            hosts.add(probe.getsockname()[0])
+    except OSError:
+        pass
+    name = socket.gethostname()
+    hosts.update({name, f'{name}.local'})
+    try:
+        hosts.update(info[4][0] for info in socket.getaddrinfo(name, None, socket.AF_INET))
+    except OSError:
+        pass
+    hosts.update(h.strip() for h in os.environ.get('BIN_VIEWER_HOSTS', '').split(',') if h.strip())
+    return {h for h in hosts if not h.startswith('127.')}
+
+
+def same_origin_post():
+    origin = request.headers.get('Origin')
+    if not origin or origin == request.host_url.rstrip('/'):
+        return True
+    # Under Referrer-Policy: no-referrer, browsers send "Origin: null" even for same-origin
+    # form posts. Sec-Fetch-Site is set by the browser itself and cannot be forged by a page.
+    return origin == 'null' and request.headers.get('Sec-Fetch-Site') == 'same-origin'
+
+
+def from_this_computer():
+    return request.remote_addr in ('127.0.0.1', '::1')
+
+
+def login_page(message='', status=200):
+    note = f'<p id="message" role="alert">{escape(message)}</p>' if message else ''
+    html = ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="same-origin">'
+            '<title>Payroll BIN File Viewer</title>'
+            '<link rel="icon" type="image/svg+xml" href="/static/favicon.svg"><link rel="stylesheet" href="/static/style.css"></head>'
+            '<body><header><div class="brand">B<span>BIN VIEWER</span></div><span class="privacy">● Local network</span></header>'
+            '<main><div class="intro"><span class="eyebrow">ACCESS REQUIRED</span><h1>Enter the access code</h1>'
+            '<p>Ask the person running the viewer for the code shown in their terminal.</p></div>'
+            f'{note}<form method="post" action="/login" class="filters"><label>Access code'
+            '<input name="code" type="password" autocomplete="off" autofocus required></label>'
+            '<button type="submit">Open viewer →</button></form></main></body></html>')
+    return Response(html, status=status, mimetype='text/html')
+
+
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    if not LAN['enabled'] or from_this_computer() or session.get('lan_ok'):
+        return redirect('/')
+    if request.method == 'GET':
+        return login_page()
+    ip, now = request.remote_addr, time.monotonic()
+    with lock:
+        recent = [t for t in LOGIN_ATTEMPTS.get(ip, []) if now - t < LOGIN_WINDOW]
+        LOGIN_ATTEMPTS[ip] = recent
+        if len(recent) >= LOGIN_LIMIT:
+            return login_page('Too many wrong codes. Wait 5 minutes and try again.', 429)
+    if secrets.compare_digest(request.form.get('code', '').strip().encode(), LAN['code'].encode()):
+        with lock:
+            LOGIN_ATTEMPTS.pop(ip, None)
+        session['lan_ok'] = True
+        return redirect('/')
+    with lock:
+        LOGIN_ATTEMPTS[ip].append(now)
+    return login_page('Wrong access code.', 401)
+
+
 @app.before_request
 def local_only():
-    if request.host.split(':')[0] not in ('localhost', '127.0.0.1'):
+    if request.host.split(':')[0] not in ('localhost', '127.0.0.1') and not (
+            LAN['enabled'] and request.host.split(':')[0] in LAN['hosts']):
         return jsonify(error='Use localhost or 127.0.0.1 to access this local viewer.'), 403
+    if LAN['enabled'] and not from_this_computer() and not session.get('lan_ok'):
+        if request.endpoint in ('login', 'static', 'favicon'):
+            if request.method == 'POST' and not same_origin_post():
+                return jsonify(error='Invalid request origin'), 403
+            return None  # the login form cannot send X-Viewer-Request
+        if request.path.startswith('/api/'):
+            return jsonify(error='Access code required. Reload the page to sign in.'), 401
+        return redirect('/login')
     if request.method == 'POST':
         if request.headers.get('X-Viewer-Request') != '1':
             return jsonify(error='Invalid viewer request'), 403
-        if request.headers.get('Origin') and request.headers['Origin'] != request.host_url.rstrip('/'):
+        if not same_origin_post():
             return jsonify(error='Invalid request origin'), 403
 
 
@@ -284,7 +369,10 @@ def upload():
 def clear():
     with lock:
         cache.pop(session.get('token'), None)
+        signed_in = session.get('lan_ok')
         session.clear()
+        if signed_in:  # Clear all removes results, not the LAN sign-in
+            session['lan_ok'] = True
     return jsonify(ok=True)
 
 
@@ -349,4 +437,24 @@ def payroll_summary():
 
 
 if __name__ == '__main__':
-    app.run(host='127.0.0.1', port=3000, debug=False)
+    import argparse
+    parser = argparse.ArgumentParser(description='Payroll BIN File Viewer')
+    parser.add_argument('--lan', action='store_true',
+                        help='also allow other devices on the same Wi-Fi/network (access code required)')
+    parser.add_argument('--port', type=int, default=3000)
+    args = parser.parse_args()
+    bind = '127.0.0.1'
+    if args.lan:
+        alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
+        code = os.environ.get('BIN_VIEWER_ACCESS_CODE') or ''.join(secrets.choice(alphabet) for _ in range(8))
+        LAN.update(enabled=True, hosts=lan_addresses(), code=code)
+        bind = '0.0.0.0'
+        print('\n' + '=' * 60)
+        print('  LAN mode: devices on the same Wi-Fi can open:')
+        for host in sorted(LAN['hosts']):
+            print(f'    http://{host}:{args.port}')
+        print(f'  Access code: {code}')
+        print('  (This computer: http://127.0.0.1:%d, no code needed)' % args.port)
+        print('  Traffic is plain HTTP. Use only on a trusted private network.')
+        print('=' * 60 + '\n')
+    app.run(host=bind, port=args.port, debug=False)
