@@ -8,6 +8,20 @@ from threading import RLock
 from zipfile import ZipFile, ZIP_DEFLATED
 from xml.sax.saxutils import escape
 
+try:
+    import flask  # noqa: F401
+except ModuleNotFoundError:
+    # Started with a Python that lacks the dependencies (e.g. system python3):
+    # re-launch the same command with the project's .venv interpreter if present.
+    import sys
+    from pathlib import Path
+    _venv = Path(__file__).resolve().parent / '.venv'
+    _python = _venv / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+    if _python.exists() and Path(sys.prefix).resolve() != _venv.resolve():
+        os.execv(str(_python), [str(_python), *sys.argv])
+    raise SystemExit('Flask is not installed. Run:\n  python3 -m venv .venv\n  .venv/bin/pip install -r requirements.txt\n'
+                     'then start the app again.')
+
 from flask import Flask, jsonify, request, session, send_file, Response
 from Bin import decrypt_aes_cbc_pkcs7, hex_to_bytes, check_fingerprints, check_fingerprint_templates, count_household_ids, is_fmr
 
@@ -36,21 +50,79 @@ def state():
         return cache[token]
 
 
+RECORD_KEYS = ('payrollHouseHolds', 'payrollDtos', 'data', 'households', 'records')
+
+
+class BinError(ValueError):
+    """A BIN processing problem that has a safe, user-facing message."""
+
+
 def extract(data):
-    records = data if isinstance(data, list) else next((data[k] for k in ['payrollHouseHolds', 'payrollDtos', 'data', 'households', 'records'] if isinstance(data, dict) and isinstance(data.get(k), list)), None)
-    if records is None or any(not isinstance(r, dict) for r in records):
-        raise ValueError('Unsupported household record structure')
+    """Find the household list exactly as Bin.py does: the first non-empty list wins."""
+    if isinstance(data, list):
+        records = data
+    elif isinstance(data, dict):
+        records = next((data[key] for key in RECORD_KEYS
+                        if isinstance(data.get(key), list) and data[key]), None)
+        if records is None:
+            if not any(isinstance(data.get(key), list) for key in RECORD_KEYS):
+                raise BinError('Unsupported household structure: no payrollHouseHolds, payrollDtos, data, households or records list was found.')
+            records = []  # every supported key is an empty list, so the file has no households
+    else:
+        raise BinError(f'Unsupported household structure: decrypted JSON is {type(data).__name__}, not a list or object.')
+    for index, record in enumerate(records):
+        if not isinstance(record, dict):
+            raise BinError(f'Unsupported household structure: record {index + 1} is {type(record).__name__}, not an object.')
     return records
+
+
+def read_upload(uploaded):
+    """Return every uploaded byte, unmodified, and confirm none were lost."""
+    expected = uploaded.content_length or 0
+    payload = uploaded.read()
+    if payload is None:
+        payload = b''
+    if expected and len(payload) < expected:
+        extra = uploaded.read()  # a short read can leave the rest of the stream unread
+        if extra:
+            payload += extra
+    if expected and len(payload) < expected:
+        raise BinError(f'File upload was truncated: {len(payload)} of {expected} bytes arrived. Add the file again.')
+    if not payload:
+        raise BinError('Empty BIN file.')
+    if len(payload) % 16:
+        raise BinError(f'Invalid AES block alignment: {len(payload)} bytes is not a multiple of 16, so the file is truncated or is not an AES BIN file.')
+    return payload
+
+
+def decrypt_upload(payload):
+    """Decrypt with Bin.py's AES-256-CBC/PKCS7 helper, keeping text errors separate."""
+    try:
+        return decrypt_aes_cbc_pkcs7(payload, hex_to_bytes(KEY), hex_to_bytes(IV))
+    except UnicodeDecodeError as exc:
+        raise BinError(f'Decryption produced invalid UTF-8 at byte {exc.start} ({exc.reason}). The content is neither plain UTF-8 JSON nor Brotli-compressed JSON, so the file is damaged or uses an unsupported format.') from exc
+    except ValueError as exc:
+        raise BinError(f'AES decryption failed: {exc} Check the file and the configured BIN_AES_KEY/BIN_AES_IV.') from exc
+
+
+def parse_json(decoded):
+    try:
+        return json.loads(decoded)
+    except json.JSONDecodeError as exc:
+        raise BinError(f'JSON parsing failed at line {exc.lineno}, column {exc.colno}: {exc.msg}.') from exc
 
 
 def person_row(person, household, role):
     if not isinstance(person, dict):
-        raise ValueError('Invalid person record')
+        raise BinError(f'Invalid person record ({role}): expected an object, got {type(person).__name__}.')
     biometric = person.get('biometric') or {}
     if not isinstance(biometric, dict):
-        raise ValueError('Invalid biometric record')
-    count, fingers = check_fingerprints(biometric)
-    templates = check_fingerprint_templates(biometric)
+        raise BinError(f'Invalid biometric record ({role}): expected an object, got {type(biometric).__name__}.')
+    try:
+        count, fingers = check_fingerprints(biometric)
+        templates = check_fingerprint_templates(biometric)
+    except (TypeError, ValueError, AttributeError, KeyError) as exc:
+        raise BinError(f'Fingerprint processing failed ({role}): {type(exc).__name__}.') from exc
     valid = sum(value == 'FMR signature' for value in templates.values())
     name = ' '.join(str(person.get(k) or person.get(k.lower()) or '') for k in ['firstName', 'lastName']).strip() or 'Unknown'
     return {'household': str(person.get('houseHoldNumber') or person.get('householdNumber') or household), 'role': role, 'name': name, 'photo': bool(biometric.get('photo')), 'fingerprints': int(count), 'fmr_count': valid, 'invalid_templates': len(fingers) - valid, 'template_checks': templates, 'status': 'Present' if fingers else 'Missing fingerprints', 'details': person}
@@ -163,16 +235,14 @@ def upload():
         result = {'id': secrets.token_hex(12), 'name': name, 'rows': [], 'cycles': 0}
         try:
             if not name.lower().endswith('.bin'):
-                raise ValueError('Only .bin files are supported')
+                raise BinError('Only .bin files are supported.')
             report(f'Reading file {file_index + 1} of {len(incoming)}')
-            payload = uploaded.read()
-            if not payload or len(payload) % 16:
-                raise ValueError('Empty or invalid AES BIN file')
+            payload = read_upload(uploaded)
             report(f'Decrypting file {file_index + 1} of {len(incoming)}')
-            decoded = decrypt_aes_cbc_pkcs7(payload, hex_to_bytes(KEY), hex_to_bytes(IV))
+            decoded = decrypt_upload(payload)
             del payload
             report(f'Parsing file {file_index + 1} of {len(incoming)}')
-            data = json.loads(decoded)
+            data = parse_json(decoded)
             del decoded
             records = extract(data)
             rows = []
@@ -181,15 +251,28 @@ def upload():
                     report(f'Processing file {file_index + 1} of {len(incoming)}: household {record_index + 1} of {len(records)}',
                            100 * (file_index + record_index / max(1, len(records))) / len(incoming))
                 number = household.get('houseHoldNumber') or household.get('householdNumber') or 'N/A'
-                rows.append(person_row(household, number, 'BIN'))
+                try:
+                    rows.append(person_row(household, number, 'BIN'))
+                except BinError as exc:
+                    raise BinError(f'Household {record_index + 1} could not be processed: {exc}') from exc
                 alternates = household.get('payrollAlternates') or household.get('alternates') or []
                 if not isinstance(alternates, list):
-                    raise ValueError('Invalid alternate records')
-                rows.extend(person_row(p, number, f'ALT-{i}') for i, p in enumerate(alternates, 1))
+                    raise BinError(f'Invalid alternate records in household {record_index + 1}: expected a list, got {type(alternates).__name__}.')
+                for alternate_index, person in enumerate(alternates, 1):
+                    try:
+                        rows.append(person_row(person, number, f'ALT-{alternate_index}'))
+                    except BinError as exc:
+                        raise BinError(f'Household {record_index + 1}, alternate {alternate_index} could not be processed: {exc}') from exc
             report(f'Counting payment entries in file {file_index + 1} of {len(incoming)}')
             result.update(rows=rows, cycles=count_household_ids(data), data=data)
-        except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
-            result['error'] = 'Invalid file, decryption failed, or unsupported payroll structure.'
+        except BinError as exc:
+            result['error'] = str(exc)
+        except MemoryError:
+            result['error'] = 'Not enough memory to process this file. Close other programs, clear results, and try a smaller file.'
+        except OSError:
+            result['error'] = 'Could not read the uploaded file. Add it again.'
+        except Exception as exc:
+            result['error'] = f'Unexpected {type(exc).__name__} while processing this file.'
         results.append(result)
     with lock:
         current['files'].extend(results)
@@ -236,6 +319,33 @@ def export(kind):
     if kind == 'xlsx':
         return send_file(xlsx(rows), mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', as_attachment=True, download_name='payroll.xlsx')
     return jsonify(error='Unsupported export format'), 400
+
+
+SUMMARY_HEADERS = ['Payroll Name', 'Households', 'Number of Payment Cycles']
+
+
+@app.get('/api/payroll-summary')
+def payroll_summary():
+    """One CSV row per successfully processed payroll, built from stored results.
+
+    Households is len(records): upload adds exactly one 'BIN' row per household
+    record. Payment cycles is the stored count_household_ids(data) value.
+    Optional ?file=<id> limits the report to one payroll.
+    """
+    file_id = request.args.get('file')
+    successful = [f for f in state()['files'] if not f.get('error')]
+    if file_id:
+        successful = [f for f in successful if f['id'] == file_id]
+        if not successful:
+            return jsonify(error='Payroll file is no longer available. Upload it again.'), 404
+    output = io.StringIO(newline='')
+    writer = csv.writer(output)
+    writer.writerow(SUMMARY_HEADERS)  # with no successful files, the report is the header row only
+    for f in successful:
+        households = sum(1 for row in f['rows'] if row['role'] == 'BIN')
+        writer.writerow([safe_cell(f['name']), households, f['cycles']])
+    return send_file(io.BytesIO(output.getvalue().encode('utf-8-sig')), mimetype='text/csv',
+                     as_attachment=True, download_name='payroll-summary.csv')
 
 
 if __name__ == '__main__':

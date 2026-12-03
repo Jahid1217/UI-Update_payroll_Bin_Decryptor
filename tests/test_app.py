@@ -39,6 +39,63 @@ class ViewerTests(unittest.TestCase):
                 ElementTree.fromstring(z.read(name))
             self.assertNotIn(b'<f>',z.read('xl/worksheets/sheet1.xml'))
 
+    def test_empty_leading_record_list_uses_later_key(self):
+        # A new export can carry an empty payrollHouseHolds beside the real records.
+        data = {'payrollHouseHolds': [], 'payrollDtos': [],
+                'data': [{'houseHoldNumber': 'H9', 'firstName': 'Kept', 'biometric': {}}]}
+        payload = AES.new(bytes.fromhex(KEY), AES.MODE_CBC, bytes.fromhex(IV)).encrypt(
+            pad(json.dumps(data).encode(), 16))
+        result = self.client.post('/api/upload?compact=1',
+            data={'files': (io.BytesIO(payload), 'empty-first.bin')}, headers={'X-Viewer-Request': '1'})
+        file = result.json['files'][0]
+        self.assertNotIn('error', file)
+        self.assertEqual([(row['household'], row['name']) for row in file['rows']], [('H9', 'Kept')])
+
+    def test_specific_upload_errors_are_reported(self):
+        def message(payload):
+            result = self.client.post('/api/upload?compact=1',
+                data={'files': (io.BytesIO(payload), 'x.bin')}, headers={'X-Viewer-Request': '1'})
+            return result.json['files'][-1]['error']
+        self.assertEqual(message(b''), 'Empty BIN file.')
+        self.assertIn('Invalid AES block alignment', message(b'1234567'))
+        not_utf8 = AES.new(bytes.fromhex(KEY), AES.MODE_CBC, bytes.fromhex(IV)).encrypt(pad(b'\xff\xfe', 16))
+        self.assertIn('invalid UTF-8', message(not_utf8))
+
+    def test_new_brotli_compressed_bin_format(self):
+        import brotli
+        data = {'binFileId': 'new', 'payrollHouseHolds': [{'houseHoldNumber': 'H7', 'firstName': 'New', 'payments': [{'householdId': 'H7'}],
+                'biometric': {'leftThumb': 'Rk1SAA=='}, 'payrollAlternates': [{'firstName': 'Alt', 'biometric': {}}]}]}
+        payload = AES.new(bytes.fromhex(KEY), AES.MODE_CBC, bytes.fromhex(IV)).encrypt(
+            pad(brotli.compress(json.dumps(data).encode()), 16))
+        file = self.client.post('/api/upload', data={'files': (io.BytesIO(payload), 'new.bin')},
+                                headers={'X-Viewer-Request': '1'}).json['files'][-1]
+        self.assertNotIn('error', file)
+        self.assertEqual(file['data'], data)
+        self.assertEqual([(r['role'], r['fingerprints'], r['fmr_count']) for r in file['rows']], [('BIN', 1, 1), ('ALT-1', 0, 0)])
+        self.assertEqual(file['cycles'], 1)
+
+    def test_payroll_summary_csv(self):
+        def summary(query=''):
+            response = self.client.get('/api/payroll-summary' + query)
+            return response, response.data.decode('utf-8-sig').splitlines()
+        response, lines = summary()  # nothing uploaded: header only
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(lines, ['Payroll Name,Households,Number of Payment Cycles'])
+        second = {'payrollDtos': [{'householdNumber': f'H{i}', 'payments': [{'householdId': 1}, {'householdId': 2}],
+                                   'alternates': [{'firstname': 'A'}]} for i in range(3)]}
+        payload = AES.new(bytes.fromhex(KEY), AES.MODE_CBC, bytes.fromhex(IV)).encrypt(pad(json.dumps(second).encode(), 16))
+        self.upload()  # valid.bin (1 household, 1 cycle) + broken.bin (failed)
+        files = self.client.post('/api/upload', data={'files': (io.BytesIO(payload), '=second.bin')},
+                                 headers={'X-Viewer-Request': '1'}).json['files']
+        response, lines = summary()
+        self.assertTrue(response.data.startswith(b'\xef\xbb\xbf'))
+        self.assertIn('attachment', response.headers['Content-Disposition'])
+        self.assertEqual(lines, ['Payroll Name,Households,Number of Payment Cycles',
+                                 'valid.bin,1,1', "'=second.bin,3,6"])
+        self.assertEqual(summary('?file=' + files[-1]['id'])[1][1:], ["'=second.bin,3,6"])
+        self.assertEqual(self.client.get('/api/payroll-summary?file=missing').status_code, 404)
+        self.assertEqual(self.client.get('/api/export/summary').status_code, 400)  # existing export API unchanged
+
     def test_sessions_clear_and_request_protection(self):
         self.upload()
         self.assertEqual(app.test_client().get('/api/files').json['files'],[])

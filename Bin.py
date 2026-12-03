@@ -17,13 +17,31 @@ def hex_to_bytes(hex_str: str) -> bytes:
 
 
 def decrypt_aes_cbc_pkcs7(cipher_bytes: bytes, key: bytes, iv: bytes) -> str:
+    """Decrypt AES-256-CBC/PKCS7 and return the UTF-8 JSON text.
+
+    Older BIN files contain plain UTF-8 JSON. Newer BIN files contain
+    Brotli-compressed JSON under the same AES key/IV; that is detected when
+    the plaintext is not valid UTF-8 and decompressed transparently.
+    """
     cipher = AES.new(key, AES.MODE_CBC, iv)
     decrypted = cipher.decrypt(cipher_bytes)
     try:
         plaintext = unpad(decrypted, AES.block_size, style="pkcs7")
     except ValueError as e:
         raise ValueError("Invalid encryption padding; check the file and encryption key") from e
-    return plaintext.decode("utf-8")
+    del decrypted
+    try:
+        return plaintext.decode("utf-8")
+    except UnicodeDecodeError as utf8_error:
+        try:
+            import brotli
+        except ImportError:
+            raise utf8_error
+        try:
+            plaintext = brotli.decompress(plaintext)
+        except brotli.error:
+            raise utf8_error from None  # neither plain UTF-8 nor Brotli: report the original problem
+        return plaintext.decode("utf-8")
 
 
 def count_household_ids(data):

@@ -85,7 +85,7 @@ function render() {
  head.append(title);section.append(head);
  if(f.error){section.append(node('p',f.error,'error-text'));$('files').append(section);return;}
  const actions=node('div',undefined,'actions'), full=node('button','View full data','subtle');full.onclick=()=>details(f.name,`/api/data/${f.id}?view=full`);actions.append(full);
- ['csv','xlsx'].forEach(kind=>{const a=node('a',kind==='csv'?'Download CSV':'Download Excel');a.href=`/api/export/${kind}?file=${encodeURIComponent(f.id)}`;actions.append(a);});head.append(actions);
+ ['csv','xlsx'].forEach(kind=>{const a=node('a',kind==='csv'?'Download CSV':'Download Excel');a.href=`/api/export/${kind}?file=${encodeURIComponent(f.id)}`;actions.append(a);});const summaryLink=node('a','Download Payroll Summary CSV');summaryLink.href=`/api/payroll-summary?file=${encodeURIComponent(f.id)}`;actions.append(summaryLink);head.append(actions);
  const roles=[...new Set(f.rows.map(r=>r.role))].sort((a,b)=>a==='BIN'?-1:b==='BIN'?1:a.localeCompare(b,undefined,{numeric:true}));
  const verification=roles.map(role=>{const group=f.rows.filter(r=>r.role===role), present=group.filter(r=>r.fingerprints>0).length;return `${role}: ${present}/${group.length} with fingerprints (${present===group.length?'MATCH':'NOT MATCH'})`;}).join(' \u00b7 ');
  const summary=node('p',verification,'fingerprint-summary');section.append(summary);
